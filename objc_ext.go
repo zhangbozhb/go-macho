@@ -276,6 +276,9 @@ func (f *File) ExtSectionReaderAsUString(sec *types.Section, handle func(name st
 
 func (f *File) ExtGetRelocSymbolAddr(addr uint64) *Symbol {
 	if f.relocMap == nil {
+		if f.Symtab == nil {
+			return nil
+		}
 		relocInfo := make(map[uint64]*Symbol)
 		for _, section := range f.Sections {
 			syms := f.Symtab.Syms
@@ -967,7 +970,30 @@ func (f *File) ExtGetObjcProtocol(vmaddr uint64) (proto *objc.Protocol, err erro
 		return nil, fmt.Errorf("failed to seek to objc protocol vmaddr: %#x; %v", vmaddr, err)
 	}
 
-	if err := binary.Read(f.cr, f.ByteOrder, &protoPtr); err != nil {
+	var raw [unsafe.Sizeof(protoPtr)]byte
+	prefixSize := int(objc.ProtocolExtendedMethodTypesOffset)
+	if _, err := io.ReadFull(f.cr, raw[:prefixSize]); err != nil {
+		return nil, fmt.Errorf("failed to read protocol_t: %v", err)
+	}
+	size := f.ByteOrder.Uint32(raw[unsafe.Offsetof(protoPtr.Size):])
+	readSize := prefixSize
+	for _, offset := range []uint32{
+		objc.ProtocolExtendedMethodTypesOffset,
+		objc.ProtocolDemangledNameOffset,
+		objc.ProtocolClassPropertiesOffset,
+	} {
+		end := offset + uint32(unsafe.Sizeof(protoPtr.ExtendedMethodTypesVMAddr))
+		if size >= end {
+			readSize = int(end)
+		}
+	}
+	if _, err := io.ReadFull(f.cr, raw[prefixSize:readSize]); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("failed to read protocol_t: %v", err)
+	}
+	if err := binary.Read(bytes.NewReader(raw[:]), f.ByteOrder, &protoPtr); err != nil {
 		return nil, fmt.Errorf("failed to read protocol_t: %v", err)
 	}
 
@@ -1033,6 +1059,13 @@ func (f *File) ExtGetObjcProtocol(vmaddr uint64) (proto *objc.Protocol, err erro
 		proto.InstanceProperties, err = f.GetObjCProperties(protoPtr.InstancePropertiesVMAddr)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read instance property vmaddr: %v", err)
+		}
+	}
+	if protoPtr.ClassPropertiesVMAddr > 0 {
+		protoPtr.ClassPropertiesVMAddr = f.vma.Convert(protoPtr.ClassPropertiesVMAddr)
+		proto.ClassProperties, err = f.GetObjCProperties(protoPtr.ClassPropertiesVMAddr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read class property vmaddr: %v", err)
 		}
 	}
 	if protoPtr.ExtendedMethodTypesVMAddr > 0 {

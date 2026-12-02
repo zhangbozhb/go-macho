@@ -115,6 +115,8 @@ func (t Type) dump(verbose bool) string {
 		}
 		return fmt.Sprintf("%s%s {%s}", addr, t.Kind, strings.Join(typargs, "\n"))
 	case CDKindClass:
+		// Imported ObjC references can contain only a name.
+		class, _ := t.Type.(Class)
 		var fields []string
 		if t.Fields != nil {
 			var faddr string
@@ -135,9 +137,9 @@ func (t Type) dump(verbose bool) string {
 			}
 		}
 		var meths []string
-		if t.Type.(Class).VTable != nil {
+		if class.VTable != nil {
 			var maddr string
-			for _, m := range t.Type.(Class).VTable.Methods {
+			for _, m := range class.VTable.Methods {
 				var static string
 				if !m.Flags.IsInstance() {
 					static = "static "
@@ -168,8 +170,8 @@ func (t Type) dump(verbose bool) string {
 		var accessor string
 		if verbose {
 			addr = fmt.Sprintf("// %#x\n", t.Address)
-			if t.Type.(Class).AccessFunctionPtr.IsSet() {
-				accessor = fmt.Sprintf(" // accessor %#x", t.Type.(Class).AccessFunctionPtr.GetAddress())
+			if class.AccessFunctionPtr.IsSet() {
+				accessor = fmt.Sprintf(" // accessor %#x", class.AccessFunctionPtr.GetAddress())
 			}
 		}
 		var parent string
@@ -182,7 +184,7 @@ func (t Type) dump(verbose bool) string {
 			}
 		}
 		var superClass string
-		if name := t.Type.(Class).SuperclassName(); name != "" {
+		if name := class.SuperclassName(); name != "" {
 			superClass = ": " + name
 		}
 		var impinf string
@@ -192,11 +194,11 @@ func (t Type) dump(verbose bool) string {
 		}
 		var ctx string
 		var size string
-		if t.Type.(Class).GenericContext != nil {
-			if len(t.Type.(Class).GenericContext.Requirements) > 0 {
+		if class.GenericContext != nil {
+			if len(class.GenericContext.Requirements) > 0 {
 				var keyargs []string
 				var where []string
-				for _, req := range t.Type.(Class).GenericContext.Requirements {
+				for _, req := range class.GenericContext.Requirements {
 					if req.Flags.HasKeyArgument() {
 						keyargs = append(keyargs, fmt.Sprintf("%s: %s", req.Param, req.Kind))
 					} else {
@@ -217,9 +219,9 @@ func (t Type) dump(verbose bool) string {
 					ctx += fmt.Sprintf("\n  where %s", strings.Join(where, ", "))
 				}
 			}
-			if t.Type.(Class).GenericContext.GenericMetadataPattern != nil && t.Type.(Class).GenericContext.GenericMetadataPattern.ValueWitnessTable != nil {
-				if t.Type.(Class).GenericContext.GenericMetadataPattern.ValueWitnessTable.Size > 0 {
-					size = fmt.Sprintf(", size: %d", t.Type.(Class).GenericContext.GenericMetadataPattern.ValueWitnessTable.Size)
+			if class.GenericContext.GenericMetadataPattern != nil && class.GenericContext.GenericMetadataPattern.ValueWitnessTable != nil {
+				if class.GenericContext.GenericMetadataPattern.ValueWitnessTable.Size > 0 {
+					size = fmt.Sprintf(", size: %d", class.GenericContext.GenericMetadataPattern.ValueWitnessTable.Size)
 				}
 			}
 		}
