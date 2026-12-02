@@ -1,6 +1,6 @@
 package types
 
-//go:generate stringer -type=HeaderFileType -trimprefix=MH_ -output header_string.go
+//go:generate go run golang.org/x/tools/cmd/stringer@v0.50.0 -type=HeaderFileType -trimprefix=MH_ -output header_string.go
 
 import (
 	"bytes"
@@ -13,15 +13,17 @@ import (
 type Magic uint32
 
 const (
-	Magic32  Magic = 0xfeedface
-	Magic64  Magic = 0xfeedfacf
-	MagicFat Magic = 0xcafebabe
+	Magic32    Magic = 0xfeedface
+	Magic64    Magic = 0xfeedfacf
+	MagicFat   Magic = 0xcafebabe
+	MagicFat64 Magic = 0xcafebabf
 )
 
 var magicStrings = []IntName{
 	{uint32(Magic32), "32-bit MachO"},
 	{uint32(Magic64), "64-bit MachO"},
 	{uint32(MagicFat), "Fat MachO"},
+	{uint32(MagicFat64), "Fat64 MachO"},
 }
 
 func (i Magic) Int() uint32      { return uint32(i) }
@@ -59,8 +61,11 @@ func (h *FileHeader) Put(b []byte, o binary.ByteOrder) int {
 	o.PutUint32(b[28:], 0)
 	return 32
 }
+
+// Write serializes the header at its magic's size: 32-bit headers have no reserved field.
 func (h *FileHeader) Write(buf *bytes.Buffer, o binary.ByteOrder) error {
-	if err := binary.Write(buf, o, h); err != nil {
+	b := make([]byte, FileHeaderSize64)
+	if _, err := buf.Write(b[:h.Put(b, o)]); err != nil {
 		return fmt.Errorf("failed to write file header: %v", err)
 	}
 	return nil

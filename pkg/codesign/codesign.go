@@ -129,35 +129,23 @@ func ParseCodeSignature(cmddat []byte) (*CodeSignature, error) {
 			}
 			cs.CodeDirectories = append(cs.CodeDirectories, *cd)
 		case types.CSSLOT_REQUIREMENTS:
-			req := types.Requirement{}
-			if err := binary.Read(r, binary.BigEndian, &req.RequirementsBlob); err != nil {
+			var hdr types.RequirementsBlob
+			if err := binary.Read(r, binary.BigEndian, &hdr); err != nil {
 				return nil, err
 			}
-			if req.RequirementsBlob.Magic != types.MAGIC_REQUIREMENT && req.RequirementsBlob.Magic != types.MAGIC_REQUIREMENTS {
-				return nil, fmt.Errorf("invalid CSSLOT_REQUIREMENTS blob magic: %s", req.RequirementsBlob.Magic)
-			}
-			datLen, err := payloadLen(req.RequirementsBlob.Length, binary.Size(types.RequirementsBlob{}), index.Offset)
+			datLen, err := payloadLen(hdr.Length, binary.Size(types.RequirementsBlob{}), index.Offset)
 			if err != nil {
 				return nil, err
 			}
-			if datLen > 0 {
-				reqData := make([]byte, datLen)
-				if err := binary.Read(r, binary.BigEndian, &reqData); err != nil {
-					return nil, err
-				}
-				rqr := bytes.NewReader(reqData)
-				if err := binary.Read(rqr, binary.BigEndian, &req.Requirements); err != nil {
-					return nil, err
-				}
-				detail, err := types.ParseRequirements(rqr, req.Requirements)
-				if err != nil {
-					return nil, err
-				}
-				req.Detail = detail
-			} else {
-				req.Detail = "empty requirement set"
+			reqData := make([]byte, datLen)
+			if err := binary.Read(r, binary.BigEndian, &reqData); err != nil {
+				return nil, err
 			}
-			cs.Requirements = append(cs.Requirements, req)
+			reqs, err := types.ParseRequirementSet(hdr, reqData)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse CSSLOT_REQUIREMENTS: %w", err)
+			}
+			cs.Requirements = append(cs.Requirements, reqs...)
 		case types.CSSLOT_ENTITLEMENTS:
 			entBlob := types.BlobHeader{}
 			if err := binary.Read(r, binary.BigEndian, &entBlob); err != nil {
@@ -511,6 +499,14 @@ func Sign(r io.Reader, config *Config) ([]byte, error) {
 	if len(config.SpecialSlots) > 0 {
 		config.NSpecialSlots = uint32(len(config.SpecialSlots))
 	}
+	if config.NSpecialSlots < uint32(types.CSSLOT_RESOURCEDIR) &&
+		len(config.SlotHashes.ResourceDir) > 0 && !bytes.Equal(config.SlotHashes.ResourceDir, types.EmptySha256Slot) {
+		config.NSpecialSlots = uint32(types.CSSLOT_RESOURCEDIR)
+	}
+	if config.NSpecialSlots > uint32(types.CSSLOT_ENTITLEMENTS_DER) {
+		return nil, fmt.Errorf("cannot re-sign a code directory with %d special slots: "+
+			"launch/library constraint slots (8-11) are not supported", config.NSpecialSlots)
+	}
 
 	// Entitlements /////////////////////////////////////////////
 	if len(config.Entitlements) > 0 {
@@ -520,12 +516,10 @@ func Sign(r io.Reader, config *Config) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to hash entitlements plist blob: %v", err)
 		}
-		if len(config.SpecialSlots) >= 5 { // if we have previous entitlements plist hash, verify it against the new one
-			if len(config.SpecialSlots[2].Hash) > 0 && !bytes.Equal(config.SpecialSlots[2].Hash, config.SlotHashes.Entitlements) {
-				return nil, fmt.Errorf("previous and calulated entitlements plist hashes do not match")
-			}
+		if prev := previousSlotHash(config.SpecialSlots, types.CSSLOT_ENTITLEMENTS); prev != nil && !bytes.Equal(prev, config.SlotHashes.Entitlements) {
+			return nil, fmt.Errorf("previous and calulated entitlements plist hashes do not match")
 		}
-		if len(config.EntitlementsDER) == 0 && bytes.Equal(config.SpecialSlots[0].Hash, types.EmptySha256Slot) {
+		if len(config.EntitlementsDER) == 0 && previousSlotHash(config.SpecialSlots, types.CSSLOT_ENTITLEMENTS_DER) == nil {
 			config.NSpecialSlots = 5
 		} else {
 			entDerBlob = types.NewBlob(types.MAGIC_EMBEDDED_ENTITLEMENTS_DER, config.EntitlementsDER)
@@ -533,10 +527,8 @@ func Sign(r io.Reader, config *Config) ([]byte, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to hash entitlements asn1/der blob: %v", err)
 			}
-			if len(config.SpecialSlots) >= 7 { // if we have previous entitlements asn1/der hash, verify it against the new one
-				if len(config.SpecialSlots[0].Hash) > 0 && !bytes.Equal(config.SpecialSlots[0].Hash, config.SlotHashes.EntitlementsDER) {
-					return nil, fmt.Errorf("previous and calulated entitlements asn1/der hashes do not match")
-				}
+			if prev := previousSlotHash(config.SpecialSlots, types.CSSLOT_ENTITLEMENTS_DER); prev != nil && !bytes.Equal(prev, config.SlotHashes.EntitlementsDER) {
+				return nil, fmt.Errorf("previous and calulated entitlements asn1/der hashes do not match")
 			}
 		}
 	}
@@ -607,6 +599,21 @@ func EstimateCodeSignatureSize(config *Config) uint64 {
 	return uint64(cdHeaderSize + cdVariableSize + extraSlotsSize + sigSize)
 }
 
+// previousSlotHash returns the hash the previous signature bound to slot, or
+// nil if that signature had no such slot or left it unbound (all zeros).
+func previousSlotHash(slots []types.SpecialSlot, slot types.SlotType) []byte {
+	for _, s := range slots {
+		if s.Index != uint32(slot) {
+			continue
+		}
+		if bytes.Equal(s.Hash, make([]byte, len(s.Hash))) {
+			return nil
+		}
+		return s.Hash
+	}
+	return nil
+}
+
 func createCodeDirectory(r io.Reader, config *Config) (*bytes.Buffer, error) {
 	var cddelta int
 	var cdbuf bytes.Buffer
@@ -618,10 +625,8 @@ func createCodeDirectory(r io.Reader, config *Config) (*bytes.Buffer, error) {
 			return nil, fmt.Errorf("failed to hash Info.plist: %v", err)
 		}
 		config.SlotHashes.InfoPlist = h.Sum(nil)
-		if len(config.SpecialSlots) >= 1 {
-			if len(config.SpecialSlots[len(config.SpecialSlots)-1].Hash) > 0 && !bytes.Equal(config.SpecialSlots[len(config.SpecialSlots)-1].Hash, config.SlotHashes.InfoPlist) {
-				return nil, fmt.Errorf("previous and calulated Info.plist hashes do not match")
-			}
+		if prev := previousSlotHash(config.SpecialSlots, types.CSSLOT_INFOSLOT); prev != nil && !bytes.Equal(prev, config.SlotHashes.InfoPlist) {
+			return nil, fmt.Errorf("previous and calulated Info.plist hashes do not match")
 		}
 	}
 
@@ -736,35 +741,26 @@ func createCodeDirectory(r io.Reader, config *Config) (*bytes.Buffer, error) {
 			return nil, fmt.Errorf("failed to write team identifier %s: %v", config.TeamID, err)
 		}
 	}
-	if len(config.Entitlements) > 0 {
-		// write CodeDirectory Entitlements ASN1/DER slot hash
-		if _, err := cdbuf.Write(config.SlotHashes.EntitlementsDER); err != nil {
-			return nil, fmt.Errorf("failed to write entitlements asn1/der hash: %v", err)
-		}
-		// write CodeDirectory DMG Specific slot hash
-		if _, err := cdbuf.Write(config.SlotHashes.DmgSpecific); err != nil {
-			return nil, fmt.Errorf("failed to write dmg specific hash: %v", err)
-		}
-		// write CodeDirectory Entitlements Plist slot hash
-		if _, err := cdbuf.Write(config.SlotHashes.Entitlements); err != nil {
-			return nil, fmt.Errorf("failed to write entitlements plist hash: %v", err)
-		}
-		// write CodeDirectory Application Specific slot hash
-		if _, err := cdbuf.Write(config.SlotHashes.AppSpecific); err != nil {
-			return nil, fmt.Errorf("failed to write app specific hash: %v", err)
-		}
-		// write CodeDirectory Resource Directory slot hash
-		if _, err := cdbuf.Write(config.SlotHashes.ResourceDir); err != nil {
-			return nil, fmt.Errorf("failed to write rsc dir hash: %v", err)
-		}
+	// write special slot hashes
+	specialSlots := [][]byte{
+		config.SlotHashes.EntitlementsDER,
+		config.SlotHashes.DmgSpecific,
+		config.SlotHashes.Entitlements,
+		config.SlotHashes.AppSpecific,
+		config.SlotHashes.ResourceDir,
+		config.SlotHashes.Requirements,
+		config.SlotHashes.InfoPlist,
 	}
-	// write CodeDirectory Requirements Blob slot hash
-	if _, err := cdbuf.Write(config.SlotHashes.Requirements); err != nil {
-		return nil, fmt.Errorf("failed to write requirements hash: %v", err)
-	}
-	// write CodeDirectory Bound Info.plist slot hash
-	if _, err := cdbuf.Write(config.SlotHashes.InfoPlist); err != nil {
-		return nil, fmt.Errorf("failed to write info.plist hash: %v", err)
+	slots := specialSlots[len(specialSlots)-int(config.NSpecialSlots):]
+	for i, h := range slots {
+		if len(h) != len(types.EmptySha256Slot) {
+			slot := types.SlotType(len(slots) - i)
+			return nil, fmt.Errorf("special slot %d (%s) hash is %d bytes, want %d",
+				slot, slot, len(h), len(types.EmptySha256Slot))
+		}
+		if _, err := cdbuf.Write(h); err != nil {
+			return nil, fmt.Errorf("failed to write special slot hashes: %v", err)
+		}
 	}
 	// write page hashes
 	var hashCount int

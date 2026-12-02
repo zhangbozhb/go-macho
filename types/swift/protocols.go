@@ -9,7 +9,7 @@ import (
 	"github.com/blacktop/go-macho/types"
 )
 
-//go:generate stringer -type GenericRequirementKind,ProtocolRequirementKind,GenericPackKind,SpecialProtocol -linecomment -output protocols_string.go
+//go:generate go run golang.org/x/tools/cmd/stringer@v0.50.0 -type GenericRequirementKind,ProtocolRequirementKind,GenericPackKind,SpecialProtocol -linecomment -output protocols_string.go
 
 // ConformanceDescriptor in __TEXT.__swift5_proto
 // This section contains an array of 32-bit signed integers.
@@ -215,9 +215,9 @@ const (
 	GRKindLayout GenericRequirementKind = 0x1F // layout
 )
 
-// InvertibleProtocolSet is a bitset of the invertible protocols (Copyable,
-// Escapable) named by a GRKindInvertedProtocols generic requirement. The
-// requirement's payload word stores this set in its high 16 bits.
+// InvertibleProtocolSet is a bitset of invertible protocols such as Copyable
+// and Escapable. A context descriptor can carry it in a trailing uint16;
+// a GRKindInvertedProtocols requirement stores it in its payload's high 16 bits.
 type InvertibleProtocolSet uint16
 
 const (

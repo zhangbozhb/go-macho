@@ -3,7 +3,6 @@ package macho
 // High level access to low level data structures.
 
 import (
-	"bufio"
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
@@ -13,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -20,6 +20,7 @@ import (
 
 	"github.com/blacktop/go-dwarf"
 
+	"github.com/blacktop/go-macho/internal/objcreader"
 	"github.com/blacktop/go-macho/internal/saferio"
 	"github.com/blacktop/go-macho/pkg/codesign"
 	"github.com/blacktop/go-macho/pkg/fixupchains"
@@ -48,25 +49,26 @@ type File struct {
 	dyldInfoRebaseValues  map[uint64]struct{}
 	dyldInfoBindsByAddr   map[uint64]types.Bind
 
-	objc   map[uint64]any
-	swift  map[uint64]any
-	ledata *bytes.Buffer // tmp storage of linkedit data
+	objc         *objcreader.Reader
+	swift        map[uint64]any
+	swiftClasses *swiftClassIndex // built lazily from GetSwiftTypes for ivar type lookups
+	ledata       *bytes.Buffer    // tmp storage of linkedit data
 
-	objcRuntimeOnce          sync.Once
-	objcHasNonFragileRuntime bool
-	objcHasFragileRuntime    bool
+	objcOnce               sync.Once
+	exportAddressOnlyBinds bool // see WithAddressOnlyBinds
 
 	sharedCacheRelativeSelectorBaseVMAddress uint64 // objc_opt version 16
-	objcSelectorBaseUnavailable              bool   // relative method selectors needed the shared cache's selector base
 	swiftAutoDemangle                        bool
 
-	mu     sync.Mutex
 	sr     types.MachoReader
 	cr     types.MachoReader
 	closer io.Closer
 
 	bindsMap *sync.Map
 	relocMap map[uint64]*Symbol
+
+	customAddressReader    bool // the active reader or address map was supplied through FileConfig
+	customPointerConverter bool // FileConfig supplied the pointer representation's decoder
 }
 
 /*
@@ -81,7 +83,7 @@ var ErrMachONoBindInfo = errors.New("MachO does not contain bind information (fi
 var ErrCStringNoTerminator = errors.New("cstring has no terminator")
 var ErrCStringNotFound = errors.New("cstring not found")
 
-// cstringBufPool reuses 4 KiB read buffers in GetCString to avoid hammering
+// cstringBufPool reuses 4 KiB read buffers in the C-string readers to avoid hammering
 // the allocator's mcentral lock when many goroutines read C strings concurrently.
 var cstringBufPool = sync.Pool{
 	New: func() any {
@@ -108,12 +110,7 @@ func (e *FormatError) Error() string {
 }
 
 func loadInSlice(c types.LoadCmd, list []types.LoadCmd) bool {
-	for _, b := range list {
-		if b == c {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, c)
 }
 
 // FileConfig is a MachO file config object
@@ -125,6 +122,30 @@ type FileConfig struct {
 	SectionReader        types.MachoReader
 	CacheReader          types.MachoReader
 	RelativeSelectorBase uint64
+	// StringTableLookup, if set, replaces NewFile's own read of the LC_SYMTAB
+	// string table. NewFile calls it once per LC_SYMTAB with the command's raw
+	// Stroff and Strsize. offset is in the coordinate space of the reader
+	// NewFile would otherwise read the table from: CacheReader if set, else
+	// SectionReader, else r. Neither value has been checked against that
+	// reader, so a lookup that serves the table must validate
+	// [offset, offset+size) itself.
+	//
+	// nameAt(off) returns the bytes from off up to, but not including, the
+	// first NUL, or up to size if there is none. NewFile calls it only with
+	// off < size and only while NewFile runs, and fails if a returned name
+	// extends past size.
+	//
+	// NewFile keeps neither function, but it stores the returned strings, or
+	// substrings of them, in File.Symtab, and they can outlive the File. They
+	// must stay valid and unmodified for as long as they are used. Ordinary Go
+	// strings satisfy this; a string built with unsafe.String must keep its
+	// backing memory valid and unchanged.
+	//
+	// Returning (nil, nil) declines the table, and NewFile reads its own copy
+	// as if no lookup were set. A non-nil error fails NewFile, whose error
+	// wraps it. Files opened through GetFileSetFileByName do not inherit the
+	// lookup.
+	StringTableLookup func(offset int64, size uint64) (nameAt func(off uint64) string, err error)
 }
 
 // Open opens the named file using os.Open and prepares it for use as a Mach-O binary.
@@ -154,15 +175,29 @@ func (f *File) Close() error {
 	return err
 }
 
+func (f *File) configureVMAddrConverter(vma types.VMAddrConverter) {
+	if vma.Converter == nil {
+		vma.Converter = f.convertToVMAddr
+	}
+	if vma.VMAddr2Offet == nil {
+		vma.VMAddr2Offet = f.getOffset
+	}
+	if vma.Offet2VMAddr == nil {
+		vma.Offet2VMAddr = f.getVMAddress
+	}
+	// The default section reader retains this pointer.
+	*f.vma = vma
+}
+
 // NewFile creates a new File for accessing a Mach-O binary in an underlying reader.
 // The Mach-O binary is expected to start at position 0 in the ReaderAt.
 func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 	var loadIncluding []types.LoadCmd
 	var loadExcluding []types.LoadCmd
+	var stringTableLookup func(int64, uint64) (func(uint64) string, error)
 
 	f := new(File)
 
-	f.objc = make(map[uint64]any)
 	f.swift = make(map[uint64]any)
 	f.swiftAutoDemangle = true
 
@@ -175,6 +210,9 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 	f.cr = f.sr
 
 	if config != nil {
+		f.customAddressReader = config[0].SectionReader != nil ||
+			config[0].CacheReader != nil || config[0].VMAddrConverter.VMAddr2Offet != nil
+		f.customPointerConverter = config[0].VMAddrConverter.Converter != nil
 		if config[0].SectionReader != nil {
 			f.sr = config[0].SectionReader
 			f.sr.Seek(config[0].Offset, io.SeekStart)
@@ -183,12 +221,11 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 		if config[0].CacheReader != nil {
 			f.cr = config[0].CacheReader
 		}
-		if config[0].VMAddrConverter.Converter != nil {
-			f.vma = &config[0].VMAddrConverter
-		}
+		f.configureVMAddrConverter(config[0].VMAddrConverter)
 		loadIncluding = config[0].LoadIncluding
 		loadExcluding = config[0].LoadExcluding
 		f.sharedCacheRelativeSelectorBaseVMAddress = config[0].RelativeSelectorBase
+		stringTableLookup = config[0].StringTableLookup
 	}
 
 	// Read and decode Mach magic to determine byte order, size.
@@ -353,9 +390,19 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 			if err := binary.Read(b, bo, &hdr); err != nil {
 				return nil, fmt.Errorf("failed to read LC_SYMTAB: %v", err)
 			}
-			strtab, err := saferio.ReadDataAt(f.cr, uint64(hdr.Strsize), int64(hdr.Stroff))
-			if err != nil {
-				return nil, fmt.Errorf("failed to read data at Stroff=%#x; %v", int64(hdr.Stroff), err)
+			var nameAt func(uint64) string
+			if stringTableLookup != nil {
+				nameAt, err = stringTableLookup(int64(hdr.Stroff), uint64(hdr.Strsize))
+				if err != nil {
+					return nil, fmt.Errorf("failed to look up string table at Stroff=%#x; %w", int64(hdr.Stroff), err)
+				}
+			}
+			if nameAt == nil { // no lookup configured, or it declined this table
+				strtab, err := saferio.ReadDataAt(f.cr, uint64(hdr.Strsize), int64(hdr.Stroff))
+				if err != nil {
+					return nil, fmt.Errorf("failed to read data at Stroff=%#x; %v", int64(hdr.Stroff), err)
+				}
+				nameAt = func(off uint64) string { return cstring(strtab[off:]) }
 			}
 			var symsz int
 			if f.Magic == types.Magic64 {
@@ -367,9 +414,9 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to read data at Symoff=%#x; %v", int64(hdr.Symoff), err)
 			}
-			st, err := f.parseSymtab(symdat, strtab, cmddat, &hdr, offset)
+			st, err := f.parseSymtab(symdat, nameAt, cmddat, &hdr, offset)
 			if err != nil {
-				return nil, fmt.Errorf("failed to read parseSymtab: %v", err)
+				return nil, fmt.Errorf("failed to read parseSymtab: %w", err)
 			}
 			st.LoadBytes = cmddat
 			st.LoadCmd = cmd
@@ -502,16 +549,19 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 			l.LoadBytes = cmddat
 			l.LoadCmd = cmd
 			l.Len = siz
-			br := bufio.NewReader(b)
-			for {
-				o, err := br.ReadString('\x00')
-				if err == io.EOF {
+			data := cmddat[binary.Size(hdr):]
+			if len(data) > 0 && data[len(data)-1] != 0 {
+				return nil, &FormatError{offset, "unterminated string in LC_IDENT command", nil}
+			}
+			data = bytes.TrimRight(data, "\x00")
+			for len(data) > 0 {
+				end := bytes.IndexByte(data, 0)
+				if end < 0 {
+					l.StrTable = append(l.StrTable, string(data))
 					break
 				}
-				if err != nil {
-					return nil, fmt.Errorf("failed to read LC_IDENT options: %v", err)
-				}
-				l.StrTable = append(l.StrTable, o)
+				l.StrTable = append(l.StrTable, string(data[:end]))
+				data = data[end+1:]
 			}
 			f.Loads = append(f.Loads, l)
 		case types.LC_FVMFILE:
@@ -666,10 +716,19 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 			}
 			l.NumModules = hdr.NumModules
 			l.Name = cstring(cmddat[hdr.NameOffset:])
-			if hdr.LinkedModulesOffset >= uint32(len(cmddat)) {
-				return nil, &FormatError{offset, "invalid linked modules in LC_PREBOUND_DYLIB command", hdr.NameOffset}
+			l.LinkedModulesOffset = hdr.LinkedModulesOffset
+			modulesStart := uint64(hdr.LinkedModulesOffset)
+			modulesSize := (uint64(hdr.NumModules) + 7) / 8
+			if !preboundDylibRangeValid(modulesStart, modulesSize, 0, uint64(len(cmddat))) {
+				return nil, &FormatError{
+					offset, "invalid linked modules in LC_PREBOUND_DYLIB command",
+					hdr.LinkedModulesOffset,
+				}
 			}
-			l.LinkedModulesBitVector = cstring(cmddat[hdr.LinkedModulesOffset:])
+			l.LinkedModulesBitVector = string(cmddat[modulesStart : modulesStart+modulesSize])
+			if err := l.validateLayout(hdr); err != nil {
+				return nil, &FormatError{offset, err.Error(), nil}
+			}
 			f.Loads = append(f.Loads, l)
 		case types.LC_ROUTINES:
 			var rt types.RoutinesCmd
@@ -1143,12 +1202,15 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 			l.LoadBytes = cmddat
 			l.LoadCmd = cmd
 			l.Len = siz
-			for i := 0; i < int(lo.Count); i++ {
-				o, err := bufio.NewReader(b).ReadString('\x00')
-				if err != nil {
-					break // FIXME: should this error?
+			l.Count = lo.Count
+			data := cmddat[binary.Size(lo):]
+			for i := uint32(0); i < lo.Count; i++ {
+				end := bytes.IndexByte(data, 0)
+				if end < 0 {
+					return nil, &FormatError{offset, "unterminated option in LC_LINKER_OPTION command", i}
 				}
-				l.Options = append(l.Options, o)
+				l.Options = append(l.Options, string(data[:end]))
+				data = data[end+1:]
 			}
 			f.Loads = append(f.Loads, l)
 		case types.LC_LINKER_OPTIMIZATION_HINT:
@@ -1407,13 +1469,36 @@ func NewFile(r io.ReaderAt, config ...FileConfig) (*File, error) {
 	return f, nil
 }
 
-func (f *File) parseSymtab(symdat, strtab, cmddat []byte, hdr *types.SymtabCmd, offset int64) (*Symtab, error) {
+// parseSymtab decodes the nlist entries in symdat. nameAt returns the name at
+// an offset into the string table, without its NUL; it is only ever called
+// with offsets below hdr.Strsize, and any name it returns that would extend
+// past the table is rejected here.
+func (f *File) parseSymtab(symdat []byte, nameAt func(uint64) string, cmddat []byte, hdr *types.SymtabCmd, offset int64) (*Symtab, error) {
 	bo := f.ByteOrder
 	c := saferio.SliceCap[Symbol](uint64(hdr.Nsyms))
 	if c < 0 {
 		return nil, &FormatError{offset, "too many symbols", nil}
 	}
+	strsize := uint64(hdr.Strsize)
+	// boundedName is the one place names come from: it applies the LC_SYMTAB
+	// bounds regardless of who supplied nameAt.
+	boundedName := func(off uint64) (string, error) {
+		if off >= strsize {
+			return "", nil
+		}
+		s := nameAt(off)
+		if uint64(len(s)) > strsize-off {
+			return "", &FormatError{offset, fmt.Sprintf("symbol name at string table offset %#x extends past Strsize=%#x", off, strsize), nil}
+		}
+		return s, nil
+	}
 	symtab := make([]Symbol, 0, c)
+	goBinary := false
+	for _, s := range f.Sections {
+		if s.Name == "__gopclntab" || s.Name == "__go_buildinfo" || s.Name == "__gosymtab" {
+			goBinary = true
+		}
+	}
 	b := bytes.NewReader(symdat)
 	for i := 0; i < int(hdr.Nsyms); i++ {
 		var n types.Nlist64
@@ -1432,18 +1517,21 @@ func (f *File) parseSymtab(symdat, strtab, cmddat []byte, hdr *types.SymtabCmd, 
 			n.Desc = n32.Desc
 			n.Value = uint64(n32.Value)
 		}
-		var name string
-		var indirectName string
-		if n.Name < uint32(len(strtab)) {
-			// We add "_" to Go symbols. Strip it here. See issue 33808.
-			name = cstring(strtab[n.Name:])
-			if strings.Contains(name, ".") && name[0] == '_' {
-				name = name[1:]
-			}
+		name, err := boundedName(uint64(n.Name))
+		if err != nil {
+			return nil, err
 		}
-		if n.Type.IsIndirectSym() && n.Value < uint64(len(strtab)) {
-			indirectName = cstring(strtab[n.Value:])
-			if strings.Contains(indirectName, ".") && indirectName[0] == '_' {
+		// We add "_" to Go symbols. Strip it here. See issue 33808.
+		// Only Go binaries: Apple toolchains emit names like _foo.cold.1.
+		if goBinary && strings.Contains(name, ".") && name[0] == '_' {
+			name = name[1:]
+		}
+		var indirectName string
+		if n.Type.IsIndirectSym() {
+			if indirectName, err = boundedName(n.Value); err != nil {
+				return nil, err
+			}
+			if goBinary && strings.Contains(indirectName, ".") && indirectName[0] == '_' {
 				indirectName = indirectName[1:]
 			}
 		}
@@ -1556,7 +1644,7 @@ func (f *File) is64bit() bool { return f.FileHeader.Magic == types.Magic64 }
 func (f *File) isArm() bool   { return f.CPU == types.CPUArm }
 func (f *File) isArm64() bool { return f.CPU == types.CPUArm64 || f.CPU == types.CPUArm6432 }
 func (f *File) isArm64e() bool {
-	return f.isArm64() && (f.SubCPU&types.CpuSubtypeMask) == types.CPUSubtypeArm64E
+	return f.CPU == types.CPUArm64 && f.SubCPU.HasArm64E()
 }
 
 func (f *File) pointerSize() uint64 {
@@ -1629,15 +1717,6 @@ func (f *File) GetOffset(address uint64) (uint64, error) {
 	return f.vma.GetOffset(address)
 }
 
-func (f *File) getOffset(address uint64) (uint64, error) {
-	for _, seg := range f.Segments() {
-		if seg.Addr <= address && address < seg.Addr+seg.Memsz {
-			return (address - seg.Addr) + seg.Offset, nil
-		}
-	}
-	return 0, fmt.Errorf("address %#x not within any segment's adress range", address)
-}
-
 // addrResolvable reports whether vmaddr can be read from this file's reader.
 //
 // In-cache files resolve addresses against the entire shared cache, so
@@ -1648,8 +1727,10 @@ func (f *File) addrResolvable(vmaddr uint64) bool {
 	if vmaddr == 0 || f.cr == nil {
 		return false
 	}
-	// Probe with a real read so segments whose Memsz exceeds Filesz (bss tails)
-	// report unresolvable, which a segment-table lookup alone would not catch.
+	if !f.hasFileData(vmaddr, 1) {
+		return false
+	}
+	// Also probe the reader so physically truncated files are unresolvable.
 	var buf [1]byte
 	n, _ := f.cr.ReadAtAddr(buf[:], vmaddr)
 	return n == len(buf)
@@ -1674,7 +1755,10 @@ func (f *File) GetBaseAddress() uint64 {
 	return f.preferredLoadAddress()
 }
 
-// GetPointer returns pointer at a given offset
+// GetPointer reads a 64-bit pointer at a file offset and applies the configured VM converter.
+// The default converter returns decoded rebases as preferred VM addresses, not runtime offsets.
+// The result is already converted; do not pass it to SlidePointer again. Use
+// GetSlidPointerAtAddress when the pointer format must be selected from its source slot.
 func (f *File) GetPointer(offset uint64) (uint64, error) {
 	// Thread-safe: Use ReadAt which doesn't modify shared state
 	buf := make([]byte, 8)
@@ -1686,15 +1770,27 @@ func (f *File) GetPointer(offset uint64) (uint64, error) {
 	return f.vma.Convert(ptr), nil
 }
 
-// GetPointerAtAddress returns pointer at a given virtual address
+// GetPointerAtAddress reads a 64-bit pointer at a VM address and applies the configured converter.
+// The default converter returns decoded rebases as preferred VM addresses, not runtime offsets.
+// The result is already converted; do not pass it to SlidePointer again. Use
+// GetSlidPointerAtAddress when the pointer format must be selected from its source slot.
 func (f *File) GetPointerAtAddress(address uint64) (uint64, error) {
-	// Thread-safe: Use ReadAtAddr which doesn't modify shared state
-	buf := make([]byte, 8)
-	if _, err := f.cr.ReadAtAddr(buf, address); err != nil {
+	return f.readPointerAtAddress(address, 8)
+}
+
+func (f *File) readPointerAtAddress(address uint64, size int) (uint64, error) {
+	var buf [8]byte
+	n, err := f.cr.ReadAtAddr(buf[:size], address)
+	if err == nil && n != size {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
 		return 0, fmt.Errorf("failed to read pointer @ %#x: %w", address, err)
 	}
-	ptr := f.ByteOrder.Uint64(buf)
-	// CRITICAL: Convert handles pointer sliding/rebasing for relocated pointers
+	ptr := uint64(f.ByteOrder.Uint32(buf[:4]))
+	if size == 8 {
+		ptr = f.ByteOrder.Uint64(buf[:])
+	}
 	return f.vma.Convert(ptr), nil
 }
 
@@ -1714,10 +1810,14 @@ func (f *File) ResetFixupsCache() {
 	}
 }
 
-// GetSlidPointerAtAddress reads the raw pointer at the given virtual address and, if it is a
-// chained rebase pointer, returns the rebased (slid) target using the fast fixup lookup. When the
-// pointer is not part of a chained rebase, the result falls back to SlidePointer behaviour.
+// GetSlidPointerAtAddress reads a pointer from a source VM address. A configured pointer converter
+// or explicitly rebased content takes precedence over image fixups. Otherwise the source slot
+// selects its chained-pointer format, and decoded rebases are returned as preferred VM addresses.
+// Do not convert the source address or result again.
 func (f *File) GetSlidPointerAtAddress(address uint64) (uint64, error) {
+	if f.customPointerConverter || f.vma.IsContentRebased {
+		return f.readPointerAtAddress(address, int(f.pointerSize()))
+	}
 	offset, offErr := f.vma.GetOffset(address)
 	var rawBuf [8]byte
 	var raw uint64
@@ -1893,8 +1993,14 @@ func (f *File) decodeDyldInfoPointerAtAddress(address, raw uint64) (uint64, bool
 	return 0, false
 }
 
-// SlidePointer returns slid or un-chained pointer
+// SlidePointer converts stored pointer bits to a VM address using the configured converter or
+// the image's fixups. Decoded chained rebases use the preferred load address.
+// Do not pass a source-slot address or an already converted result.
+// Use GetSlidPointerAtAddress when the source slot is available, especially for mixed formats.
 func (f *File) SlidePointer(ptr uint64) uint64 {
+	if f.customPointerConverter || f.vma.IsContentRebased {
+		return f.vma.Convert(ptr)
+	}
 	if resolved, ok := f.decodeChainedPointer(ptr); ok {
 		return resolved
 	}
@@ -1907,6 +2013,9 @@ func (f *File) SlidePointer(ptr uint64) uint64 {
 func (f *File) convertToVMAddr(value uint64) uint64 {
 	if value == 0 {
 		return 0
+	}
+	if f.vma.IsContentRebased {
+		return value - uint64(f.vma.Slide)
 	}
 	if resolved, ok := f.decodeChainedPointer(value); ok {
 		return resolved
@@ -1970,6 +2079,7 @@ func (f *File) GetBindName(pointer uint64) (string, error) {
 // GetCString returns a c-string at a given virtual address in the MachO
 func (f *File) GetCString(addr uint64) (string, error) {
 	const maxLength = 1 << 20 // 1 MiB safety cap
+	limit := f.fileDataSize(addr, maxLength)
 
 	bp := cstringBufPool.Get().(*[]byte)
 	buf := *bp
@@ -1978,15 +2088,19 @@ func (f *File) GetCString(addr uint64) (string, error) {
 	var out []byte
 	current := addr
 
-	for len(out) < maxLength {
-		n, err := f.cr.ReadAtAddr(buf, current)
+	for uint64(len(out)) < limit {
+		readBuf := buf
+		if remaining := limit - uint64(len(out)); uint64(len(readBuf)) > remaining {
+			readBuf = readBuf[:remaining]
+		}
+		n, err := f.cr.ReadAtAddr(readBuf, current)
 		if n > 0 {
 			nullIdx := bytes.IndexByte(buf[:n], 0)
 			if nullIdx >= 0 {
-				out = append(out, buf[:nullIdx]...)
 				if len(out) == 0 {
-					return "", nil
+					return string(buf[:nullIdx]), nil
 				}
+				out = append(out, buf[:nullIdx]...)
 				return string(out), nil
 			}
 			out = append(out, buf[:n]...)
@@ -2031,11 +2145,29 @@ func (f *File) getUTF16String(addr, charCount uint64) (string, error) {
 	if _, err := f.cr.ReadAtAddr(buf, addr); err != nil {
 		return "", fmt.Errorf("failed to read UTF-16 string at address %#x: %w", addr, err)
 	}
-	codes := make([]uint16, charCount)
-	for i := range codes {
-		codes[i] = f.ByteOrder.Uint16(buf[i*2:])
+	var out strings.Builder
+	// A code unit needs at most three UTF-8 bytes; a surrogate pair needs four.
+	out.Grow(int(charCount) * 3)
+	for i := 0; i < len(buf); i += 2 {
+		code := f.ByteOrder.Uint16(buf[i:])
+		r := rune(code)
+		switch {
+		case code >= 0xd800 && code <= 0xdbff:
+			if i+2 < len(buf) {
+				next := f.ByteOrder.Uint16(buf[i+2:])
+				if next >= 0xdc00 && next <= 0xdfff {
+					r = utf16.DecodeRune(r, rune(next))
+					i += 2
+					break
+				}
+			}
+			r = unicode.ReplacementChar
+		case code >= 0xdc00 && code <= 0xdfff:
+			r = unicode.ReplacementChar
+		}
+		out.WriteRune(r)
 	}
-	return string(utf16.Decode(codes)), nil
+	return out.String(), nil
 }
 
 func (f *File) GetCStrings() (map[string]map[string]uint64, error) {
@@ -2052,22 +2184,15 @@ func (f *File) GetCStrings() (map[string]map[string]uint64, error) {
 			section := fmt.Sprintf("%s.%s", sec.Seg, sec.Name)
 			strs[section] = make(map[string]uint64)
 
-			csr := bytes.NewBuffer(dat)
-
-			for {
-				pos := sec.Addr + uint64(csr.Cap()-csr.Len())
-
-				s, err := csr.ReadString('\x00')
-
-				if err == io.EOF {
+			text := string(dat)
+			for off := 0; off < len(text); {
+				end := strings.IndexByte(text[off:], 0)
+				if end < 0 {
 					break
 				}
-
-				if err != nil {
-					return nil, fmt.Errorf("failed to read string: %v", err)
-				}
-
-				s = strings.Trim(s, "\x00")
+				pos := sec.Addr + uint64(off)
+				s := text[off : off+end]
+				off += end + 1
 
 				if len(s) > 0 {
 					// Check if string contains printable characters (including Unicode like emojis)
@@ -2091,12 +2216,11 @@ func (f *File) GetCStrings() (map[string]map[string]uint64, error) {
 
 // GetCStringAtOffset returns a c-string at a given offset into the MachO
 func (f *File) GetCStringAtOffset(strOffset int64) (string, error) {
-	const (
-		chunkSize = 0x1000  // 4 KiB per read attempt
-		maxLength = 1 << 20 // 1 MiB safety cap
-	)
+	const maxLength = 1 << 20 // 1 MiB safety cap
 
-	buf := make([]byte, chunkSize)
+	bp := cstringBufPool.Get().(*[]byte)
+	buf := *bp
+	defer cstringBufPool.Put(bp)
 	var out []byte
 	current := strOffset
 
@@ -2105,10 +2229,10 @@ func (f *File) GetCStringAtOffset(strOffset int64) (string, error) {
 		if n > 0 {
 			nullIdx := bytes.IndexByte(buf[:n], 0)
 			if nullIdx >= 0 {
-				out = append(out, buf[:nullIdx]...)
 				if len(out) == 0 {
-					return "", nil
+					return string(buf[:nullIdx]), nil
 				}
+				out = append(out, buf[:nullIdx]...)
 				return string(out), nil
 			}
 			out = append(out, buf[:n]...)
@@ -2225,12 +2349,7 @@ func (f *File) FindSegmentForVMAddr(vmAddr uint64) *Segment {
 			}
 		}
 	}
-	for _, seg := range f.Segments() {
-		if seg.Addr <= vmAddr && vmAddr < seg.Addr+seg.Memsz {
-			return seg
-		}
-	}
-	return nil
+	return f.segmentForFileAddress(vmAddr)
 }
 
 // FindSectionForVMAddr returns the section containing a given virtual memory ddress.

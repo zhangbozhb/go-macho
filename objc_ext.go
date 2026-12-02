@@ -154,14 +154,13 @@ func (f *File) ExtProcessSections(matcher SectionMatcher, handle func(sec *types
 //	@return []byte
 //	@return error
 func (f *File) ExtSectionReadData(sec *types.Section) ([]byte, error) {
-	off, err := f.vma.GetOffset(f.vma.Convert(sec.Addr))
-	if err != nil {
-		return nil, fmt.Errorf("failed to convert vmaddr: %v", err)
-	}
-	_, _ = f.cr.Seek(int64(off), io.SeekStart)
 	dat := make([]byte, sec.Size)
-	if err := binary.Read(f.cr, f.ByteOrder, dat); err != nil {
+	n, err := f.cr.ReadAtAddr(dat, sec.Addr)
+	if err != nil {
 		return nil, fmt.Errorf("failed to read %s.%s data: %v", sec.Seg, sec.Name, err)
+	}
+	if n != len(dat) {
+		return nil, io.ErrUnexpectedEOF
 	}
 	return dat, nil
 }
@@ -401,7 +400,7 @@ func (f *File) ExtGetCFStrings(matchers ...SectionMatcher) ([]objc.CFString, err
 			if err != nil {
 				return fmt.Errorf("failed to read cstring: %v", err)
 			}
-			if c, ok := f.objc[cfstrings[idx].IsaVMAddr]; ok {
+			if c, ok := f.GetObjC(cfstrings[idx].IsaVMAddr); ok {
 				cfstrings[idx].Class = c.(*objc.Class)
 			}
 			cfstrings[idx].Address = sec.Addr + uint64(idx*binary.Size(objc.CFString64Type{}))
@@ -624,6 +623,45 @@ func (f *File) MockClass(rawName string, address uint64, isMeta bool) *objc.Clas
 	return MockClass(rawName, address, isMeta)
 }
 
+func (f *File) rebasePtr(ptr uint64) uint64 {
+	if f.Flags.DylibInCache() {
+		return ptr
+	} else {
+		if ptr > f.GetBaseAddress() {
+			return ptr
+		}
+		return ptr + f.GetBaseAddress()
+	}
+}
+
+func (f *File) disablePreattachedCategories(vmaddr uint64) (uint64, error) {
+	if (vmaddr & 1) != 0 { // has preattached categories
+		if err := f.cr.SeekToAddr(vmaddr & 0xFFFFFFFFFFFFFFFE); err != nil {
+			return 0, fmt.Errorf("failed to seek to entry_list_t at %#x: %v", vmaddr&0xFFFFFFFFFFFFFFFE, err)
+		}
+
+		var entryList objc.EntryList
+		if err := binary.Read(f.cr, f.ByteOrder, &entryList); err != nil {
+			return 0, fmt.Errorf("failed to read entry_list_t at %#x: %v", vmaddr&0xFFFFFFFFFFFFFFFE, err)
+		}
+
+		entries := make([]objc.Entry, entryList.Count)
+		if err := binary.Read(f.cr, f.ByteOrder, &entries); err != nil {
+			return 0, fmt.Errorf("failed to read entries[entry_count]: %v", err)
+		}
+
+		curr := (vmaddr & 0xFFFFFFFFFFFFFFFE) + uint64(binary.Size(entryList))
+
+		var mladdrs []uint64
+		for idx, entry := range entries {
+			mladdrs = append(mladdrs, uint64(int64(curr)+int64(idx*binary.Size(entry))+entry.MethodListOffset()))
+		}
+
+		return mladdrs[len(mladdrs)-1], nil
+	}
+	return vmaddr, nil
+}
+
 func (f *File) ExtGetObjCClass(vmaddr uint64, simple bool) (*objc.Class, error) {
 	if c, ok := f.GetObjC(vmaddr); ok {
 		cls := c.(*objc.Class)
@@ -691,7 +729,7 @@ func (f *File) ExtGetObjCClass(vmaddr uint64, simple bool) (*objc.Class, error) 
 		if err != nil {
 			return nil, fmt.Errorf("failed to disable preattached categories: %v", err)
 		}
-		prots, err = f.parseObjcProtocolList(info.BaseProtocolsVMAddr)
+		prots, err = f.objcReader().ParseProtocolList(info.BaseProtocolsVMAddr)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read protocols vmaddr: %v", err)
 		}
@@ -1090,7 +1128,7 @@ func (f *File) ExtGetObjCCategory(vmaddr uint64) (cat *objc.Category, err error)
 	}
 	if categoryPtr.ClsVMAddr > 0 {
 		categoryPtr.ClsVMAddr = f.vma.Convert(categoryPtr.ClsVMAddr)
-		if c, ok := f.objc[categoryPtr.ClsVMAddr]; ok {
+		if c, ok := f.GetObjC(categoryPtr.ClsVMAddr); ok {
 			category.Class = c.(*objc.Class)
 		} else {
 			category.Class, err = f.ExtGetObjCClass(categoryPtr.ClsVMAddr, false)
@@ -1133,7 +1171,7 @@ func (f *File) ExtGetObjCCategory(vmaddr uint64) (cat *objc.Category, err error)
 	}
 	if categoryPtr.ProtocolsVMAddr > 0 {
 		categoryPtr.ProtocolsVMAddr = f.vma.Convert(categoryPtr.ProtocolsVMAddr)
-		category.Protocols, err = f.parseObjcProtocolList(categoryPtr.ProtocolsVMAddr)
+		category.Protocols, err = f.objcReader().ParseProtocolList(categoryPtr.ProtocolsVMAddr)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read protocols vmaddr: %v", err)
 		}

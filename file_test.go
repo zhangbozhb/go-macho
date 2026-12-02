@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -366,8 +367,115 @@ func TestAddrResolvable(t *testing.T) {
 		addrBase: cacheOnlyAddr,
 		addrData: []byte{0xaa},
 	}
+	f.customAddressReader = true
 	if got := f.addrResolvable(cacheOnlyAddr); !got {
 		t.Fatalf("addrResolvable(%#x) = false, want true through active cache reader", cacheOnlyAddr)
+	}
+}
+
+func fileBackingMachO(t *testing.T, segment types.Segment64, sections ...types.Section64) []byte {
+	t.Helper()
+	segment.LoadCmd = types.LC_SEGMENT_64
+	segment.Len = uint32(binary.Size(segment) + len(sections)*binary.Size(types.Section64{}))
+	segment.Nsect = uint32(len(sections))
+	copy(segment.Name[:], "__DATA")
+	linkedit := types.Segment64{
+		LoadCmd: types.LC_SEGMENT_64,
+		Len:     uint32(binary.Size(types.Segment64{})),
+		Addr:    0x5000,
+		Memsz:   0x400,
+		Offset:  0x400,
+		Filesz:  0x400,
+	}
+	copy(linkedit.Name[:], "__LINKEDIT")
+	header := types.FileHeader{
+		Magic:        types.Magic64,
+		CPU:          types.CPUArm64,
+		Type:         types.MH_DYLIB,
+		NCommands:    2,
+		SizeCommands: segment.Len + linkedit.Len,
+	}
+	data := bytes.Repeat([]byte{0xff}, 0x800)
+	headerSize := header.Put(data, binary.LittleEndian)
+	var commands bytes.Buffer
+	if err := binary.Write(&commands, binary.LittleEndian, segment); err != nil {
+		t.Fatal(err)
+	}
+	for _, section := range sections {
+		if err := binary.Write(&commands, binary.LittleEndian, section); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := binary.Write(&commands, binary.LittleEndian, linkedit); err != nil {
+		t.Fatal(err)
+	}
+	copy(data[headerSize:], commands.Bytes())
+	return data
+}
+
+func TestGetOffsetBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		segment types.Segment64
+		addr    uint64
+		want    uint64
+		wantErr bool
+	}{
+		{
+			name:    "BSS remains mapped",
+			segment: types.Segment64{Addr: 0x1000, Memsz: 0x1000, Offset: 0x200, Filesz: 0x200},
+			addr:    0x1300,
+			want:    0x500,
+		},
+		{
+			name:    "wrapping VM end",
+			segment: types.Segment64{Addr: ^uint64(0) - 0xf, Memsz: 0x20, Offset: 0x200, Filesz: 0x20},
+			addr:    ^uint64(0),
+			want:    0x20f,
+		},
+		{
+			name:    "wrapped file offset",
+			segment: types.Segment64{Addr: 0x1000, Memsz: ^uint64(0) - 0x1000, Offset: 1<<63 - 1, Filesz: 1},
+			addr:    0x8000000000001581,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := fileBackingMachO(t, tc.segment)
+			copy(data[0x580:], "ALIAS!!!")
+			f, err := NewFile(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := f.GetOffset(tc.addr)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("GetOffset(%#x) = %#x without an error", tc.addr, got)
+				}
+				var buf [8]byte
+				if n, err := f.ReadAtAddr(buf[:], tc.addr); n != 0 || err == nil {
+					t.Fatalf("ReadAtAddr(%#x) = %d, %v; want no wrapped read", tc.addr, n, err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("GetOffset(%#x) = %#x, %v; want %#x", tc.addr, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestFileBackingRanges(t *testing.T) {
+	f := new(File)
+	if got := f.fileDataSize(0, 0); got != 0 {
+		t.Fatalf("zero-size backing = %d", got)
+	}
+	if err := f.checkFileData(0, 0); err != nil {
+		t.Fatalf("empty range: %v", err)
+	}
+	f.customAddressReader = true
+	if err := f.checkFileData(^uint64(0), 2); err == nil {
+		t.Fatal("configured reader accepted a wrapping range")
 	}
 }
 
@@ -610,6 +718,306 @@ func TestOpenFat(t *testing.T) {
 	}
 }
 
+func TestOpenFat64(t *testing.T) {
+	data, want := readFatTestdata(t)
+	for i, a := range want.Arches {
+		if a.Offset == 0 || a.Offset64 != uint64(a.Offset) || a.Size == 0 || a.Size64 != uint64(a.Size) {
+			t.Errorf("fat architecture #%d: got Offset64 %#x Size64 %#x, want %#x %#x", i, a.Offset64, a.Size64, a.Offset, a.Size)
+		}
+	}
+	var arches []fatArch64Header
+	for _, a := range want.Arches {
+		arches = append(arches, arch64(a, uint64(a.Offset), uint64(a.Size)))
+	}
+	header := fat64Header(t, arches...)
+	if len(header) > int(want.Arches[0].Offset) {
+		t.Fatalf("test setup: fat64 header (%d bytes) overlaps the first image", len(header))
+	}
+	copy(data, header)
+
+	ff, err := NewFatFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ff.Magic != types.MagicFat64 {
+		t.Errorf("NewFatFile: got magic number %#x, want %#x", ff.Magic, types.MagicFat64)
+	}
+	if len(ff.Arches) != len(want.Arches) {
+		t.Fatalf("NewFatFile: got %d architectures, want %d", len(ff.Arches), len(want.Arches))
+	}
+	for i := range ff.Arches {
+		got, want := &ff.Arches[i], &want.Arches[i]
+		if got.FatArchHeader != want.FatArchHeader {
+			t.Errorf("architecture #%d: got header %+v, want %+v", i, got.FatArchHeader, want.FatArchHeader)
+		}
+		if got.Offset64 != uint64(want.Offset) || got.Size64 != uint64(want.Size) {
+			t.Errorf("architecture #%d: got offset %#x size %#x, want %#x %#x", i, got.Offset64, got.Size64, want.Offset, want.Size)
+		}
+		if !reflect.DeepEqual(got.FileHeader, want.FileHeader) {
+			t.Errorf("architecture #%d header:\n\tgot %#v\n\twant %#v\n", i, got.FileHeader, want.FileHeader)
+		}
+	}
+}
+
+// sparseFat64 serves a fat64 header at offset 0 and one image at base, padded
+// with zeros to size, so tests can use offsets and sizes beyond 4 GiB without
+// a file that large.
+type sparseFat64 struct {
+	header, image []byte
+	base, size    int64
+}
+
+func (s sparseFat64) ReadAt(p []byte, off int64) (int, error) {
+	src, end := s.header, int64(len(s.header))
+	if off >= s.base {
+		src, end, off = s.image, s.size, off-s.base
+	}
+	if off >= end {
+		return 0, io.EOF
+	}
+	var err error
+	if int64(len(p)) > end-off {
+		p, err = p[:end-off], io.EOF
+	}
+	clear(p)
+	if off < int64(len(src)) {
+		copy(p, src[off:])
+	}
+	return len(p), err
+}
+
+// readFatTestdata returns the bytes of the fat test binary and the FatFile
+// parsed from a copy of them, so tests are free to modify the bytes.
+func readFatTestdata(t *testing.T) ([]byte, *FatFile) {
+	t.Helper()
+	data, err := obscuretestdata.ReadFile("internal/testdata/fat-gcc-386-amd64-darwin-exec.base64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ff, err := NewFatFile(bytes.NewReader(bytes.Clone(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data, ff
+}
+
+// arch64 returns a fat_arch_64 for a's architecture at the given offset and size.
+func arch64(a FatArch, offset, size uint64) fatArch64Header {
+	return fatArch64Header{CPU: a.CPU, SubCPU: a.SubCPU, Offset: offset, Size: size, Align: a.Align}
+}
+
+func fat64Header(t *testing.T, arches ...fatArch64Header) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	for _, v := range []any{types.MagicFat64, uint32(len(arches)), arches} {
+		if err := binary.Write(&b, binary.BigEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b.Bytes()
+}
+
+func TestOpenFat64Large(t *testing.T) {
+	data, src := readFatTestdata(t)
+	a := src.Arches[1]
+	image := data[a.Offset : a.Offset+a.Size]
+
+	tests := []struct {
+		name                 string
+		offset, size         uint64
+		wantOffset, wantSize uint32
+	}{
+		{"offset beyond 4 GiB", 1<<32 + 0x4000, uint64(len(image)), 0, uint32(len(image))},
+		{"size beyond 4 GiB", 0x4000, 1 << 40, 0x4000, 0},
+		{"both beyond 4 GiB", 1<<32 + 0x4000, 1 << 40, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			header := fat64Header(t, arch64(a, tt.offset, tt.size))
+			r := sparseFat64{header, image, int64(tt.offset), int64(tt.size)}
+			// Callers that read only the 32-bit Offset and Size must not
+			// be handed an image those fields cannot describe.
+			_, err := NewFatFile(r)
+			var fe *FormatError
+			if !errors.As(err, &fe) || fe.off != 8 || !strings.Contains(fe.msg, "does not fit in 32 bits") {
+				t.Fatalf("NewFatFile without LargeImages: got error %v, want a FormatError at 8 for an image that does not fit in 32 bits", err)
+			}
+			ff, err := NewFatFileWithConfig(r, FatConfig{LargeImages: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := &ff.Arches[0]
+			if got.Offset64 != tt.offset || got.Size64 != tt.size {
+				t.Errorf("got Offset64 %#x Size64 %#x, want %#x %#x", got.Offset64, got.Size64, tt.offset, tt.size)
+			}
+			if got.Offset != tt.wantOffset || got.Size != tt.wantSize {
+				t.Errorf("got Offset %#x Size %#x, want %#x %#x", got.Offset, got.Size, tt.wantOffset, tt.wantSize)
+			}
+			if !reflect.DeepEqual(got.FileHeader, a.FileHeader) {
+				t.Errorf("header:\n\tgot %#v\n\twant %#v\n", got.FileHeader, a.FileHeader)
+			}
+		})
+	}
+}
+
+func TestOpenFatImagePastEOF(t *testing.T) {
+	data, src := readFatTestdata(t)
+	a := src.Arches[len(src.Arches)-1]
+	end := a.Offset + a.Size
+	image := data[a.Offset:end]
+	header := fat64Header(t, arch64(a, 1<<32, uint64(len(image))+1))
+
+	for name, r := range map[string]io.ReaderAt{
+		"fat":   bytes.NewReader(data[:end-1]),
+		"fat64": sparseFat64{header, image, 1 << 32, int64(len(image))},
+	} {
+		_, err := NewFatFileWithConfig(r, FatConfig{LargeImages: true})
+		var fe *FormatError
+		if !errors.As(err, &fe) || !strings.Contains(fe.msg, "past end of file") {
+			t.Errorf("%s: got error %v, want a FormatError for an image past end of file", name, err)
+		}
+	}
+}
+
+func TestOpenFat64OutOfRange(t *testing.T) {
+	tests := []struct {
+		name         string
+		offset, size uint64
+	}{
+		{"offset above MaxInt64", 1 << 63, 0x1000},
+		{"offset MaxUint64", 1<<64 - 1, 0},
+		{"end above MaxInt64", 0x1000, 1<<63 - 1},
+		{"size above MaxInt64", 0, 1 << 63},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			header := fat64Header(t, fatArch64Header{CPU: types.CPUAmd64, Offset: tt.offset, Size: tt.size})
+			for _, cfg := range []FatConfig{{}, {LargeImages: true}} {
+				_, err := NewFatFileWithConfig(bytes.NewReader(header), cfg)
+				var fe *FormatError
+				if !errors.As(err, &fe) {
+					t.Fatalf("NewFatFileWithConfig(%+v): got error %v, want *FormatError", cfg, err)
+				}
+				if fe.off != 8 || fe.msg != "fat_arch_64 image out of range" {
+					t.Errorf("NewFatFileWithConfig(%+v): got %q at offset %d, want %q at 8 (the fat_arch_64 entry)", cfg, fe.msg, fe.off, "fat_arch_64 image out of range")
+				}
+			}
+		})
+	}
+}
+
+func TestOpenFat64LargeFile(t *testing.T) {
+	data, src := readFatTestdata(t)
+	a := src.Arches[0]
+	header := fat64Header(t, arch64(a, 1<<32, uint64(a.Size)))
+	name := filepath.Join(t.TempDir(), "fat64")
+	f, err := os.Create(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Writing the image at 4 GiB leaves a hole before it, so the file is sparse.
+	_, err = f.Write(header)
+	if err == nil {
+		_, err = f.WriteAt(data[a.Offset:a.Offset+a.Size], 1<<32)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		t.Skipf("cannot create a sparse 4 GiB file: %v", err)
+	}
+
+	if ff, err := OpenFat(name); err == nil {
+		ff.Close()
+		t.Error("OpenFat without LargeImages: succeeded on an image at 4 GiB")
+	}
+	ff, err := OpenFatWithConfig(name, FatConfig{LargeImages: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ff.Close()
+	if got := ff.Arches[0]; got.Offset64 != 1<<32 || got.Offset != 0 || got.Size64 != uint64(a.Size) {
+		t.Errorf("got Offset64 %#x Offset %#x Size64 %#x, want %#x 0 %#x", got.Offset64, got.Offset, got.Size64, uint64(1<<32), a.Size)
+	}
+}
+
+func TestCreateFatTooLarge(t *testing.T) {
+	// The inputs are sparse and not Mach-O files: were CreateFat to read
+	// one, it would allocate gigabytes and then fail to parse it rather than
+	// report that it does not fit.
+	tests := []struct {
+		name  string
+		sizes []int64
+		want  int // index of the input that does not fit
+	}{
+		{"size", []int64{1 << 32}, 0},
+		{"offset", []int64{1<<32 - align, 1}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var in []string
+			for i, size := range tt.sizes {
+				name := filepath.Join(dir, fmt.Sprintf("in%d", i))
+				f, err := os.Create(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = f.Truncate(size)
+				if cerr := f.Close(); err == nil {
+					err = cerr
+				}
+				if err != nil {
+					t.Skipf("cannot create a sparse %d-byte file: %v", size, err)
+				}
+				in = append(in, name)
+			}
+			out := filepath.Join(dir, "fat")
+			_, err := CreateFat(out, in...)
+			want := fmt.Sprintf("failed to add %s: image does not fit in a 32-bit fat file", in[tt.want])
+			if err == nil || err.Error() != want {
+				t.Errorf("CreateFat: got error %v, want %q", err, want)
+			}
+			if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("CreateFat left an output file behind: %v", err)
+			}
+		})
+	}
+}
+
+func TestOpenFatTruncatedArch(t *testing.T) {
+	for _, magic := range []types.Magic{types.MagicFat, types.MagicFat64} {
+		var b bytes.Buffer
+		binary.Write(&b, binary.BigEndian, magic)
+		binary.Write(&b, binary.BigEndian, uint32(2))
+		b.Write(make([]byte, 10))
+		_, err := NewFatFile(bytes.NewReader(b.Bytes()))
+		var fe *FormatError
+		if !errors.As(err, &fe) {
+			t.Fatalf("magic %#x: got error %v, want *FormatError", magic, err)
+		}
+		if fe.off != 8 || !strings.Contains(fe.msg, "invalid fat_arch") {
+			t.Errorf("magic %#x: got %q at offset %d, want an invalid fat_arch header at 8", magic, fe.msg, fe.off)
+		}
+	}
+}
+
+// The signatures of NewFatFile and OpenFat are part of the API: callers assign
+// them to function values.
+var (
+	_ func(io.ReaderAt) (*FatFile, error) = NewFatFile
+	_ func(string) (*FatFile, error)      = OpenFat
+)
+
+func TestFatArchHeaderSizes(t *testing.T) {
+	if got := binary.Size(FatArchHeader{}); got != fatArchHeaderSize {
+		t.Errorf("binary.Size(FatArchHeader{}) = %d, want %d", got, fatArchHeaderSize)
+	}
+	if got := binary.Size(fatArch64Header{}); got != fatArch64HeaderSize {
+		t.Errorf("binary.Size(fatArch64Header{}) = %d, want %d", got, fatArch64HeaderSize)
+	}
+}
+
 func TestOpenFatFailure(t *testing.T) {
 	filename := "file.go" // not a Mach-O file
 	if _, err := OpenFat(filename); err == nil {
@@ -673,7 +1081,9 @@ func TestNewFile(t *testing.T) {
 	fmt.Println(got.FileTOC.String())
 
 	if cs := got.CodeSignature(); cs != nil {
-		fmt.Println(cs.Requirements[0].Detail)
+		for _, req := range cs.Requirements {
+			fmt.Println(req.Detail)
+		}
 
 		if len(cs.LaunchConstraintsSelf) > 0 {
 			os.WriteFile("lc_self.bin", cs.LaunchConstraintsSelf, 0644)
@@ -1151,6 +1561,396 @@ func TestNewFileWithObjC(t *testing.T) {
 			}
 		} else {
 			t.Fatalf(err.Error())
+		}
+	}
+}
+
+// cstringReader maps virtual addresses directly to in-memory offsets.
+type cstringReader struct {
+	*bytes.Reader
+	chunk   int
+	readErr error
+	stall   bool
+}
+
+func (r *cstringReader) SeekToAddr(addr uint64) error {
+	_, err := r.Seek(int64(addr), io.SeekStart)
+	return err
+}
+
+func (r *cstringReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.stall || r.readErr != nil {
+		return 0, r.readErr
+	}
+	if r.chunk > 0 && len(p) > r.chunk {
+		p = p[:r.chunk]
+	}
+	return r.Reader.ReadAt(p, off)
+}
+
+func (r *cstringReader) ReadAtAddr(p []byte, addr uint64) (int, error) {
+	return r.ReadAt(p, int64(addr))
+}
+
+func TestCStringReaders(t *testing.T) {
+	readFailure := errors.New("read failure")
+	for _, tc := range []struct {
+		name    string
+		data    string
+		want    string
+		err     error
+		chunk   int
+		stall   bool
+		readErr error
+	}{
+		{name: "empty", data: "\x00"},
+		{name: "short", data: "hello\x00ignored", want: "hello"},
+		{
+			name: "last byte of chunk", data: strings.Repeat("x", 4095) + "\x00",
+			want: strings.Repeat("x", 4095),
+		},
+		{
+			name: "chunk boundary", data: strings.Repeat("x", 4096) + "\x00",
+			want: strings.Repeat("x", 4096),
+		},
+		{
+			name: "multiple chunks", data: strings.Repeat("x", 9000) + "\x00",
+			want: strings.Repeat("x", 9000),
+		},
+		{name: "short reads", data: "hello world\x00", want: "hello world", chunk: 3},
+		{
+			name: "cap terminator", data: strings.Repeat("x", (1<<20)-1) + "\x00",
+			want: strings.Repeat("x", (1<<20)-1),
+		},
+		{name: "past cap", data: strings.Repeat("x", 1<<20) + "\x00", err: ErrCStringNoTerminator},
+		{name: "missing", err: ErrCStringNotFound},
+		{name: "unterminated", data: "hello", err: ErrCStringNoTerminator},
+		{name: "unterminated chunk", data: strings.Repeat("x", 4096), err: ErrCStringNoTerminator},
+		{name: "stalled", stall: true, err: ErrCStringNotFound},
+		{name: "read error", readErr: readFailure, err: readFailure},
+	} {
+		for _, offset := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/offset=%t", tc.name, offset), func(t *testing.T) {
+				f := &File{customAddressReader: true, cr: &cstringReader{
+					Reader: bytes.NewReader([]byte("pad" + tc.data)),
+					chunk:  tc.chunk, stall: tc.stall, readErr: tc.readErr,
+				}}
+				var got string
+				var err error
+				location := "address"
+				if offset {
+					location = "offset"
+					got, err = f.GetCStringAtOffset(3)
+				} else {
+					got, err = f.GetCString(3)
+				}
+				if got != tc.want || !errors.Is(err, tc.err) {
+					t.Fatalf("got %q, %v; want string length %d, %v", got, err, len(tc.want), tc.err)
+				}
+				if tc.err != nil {
+					wantErr := fmt.Sprintf("%s at %s 0x3", tc.err, location)
+					if tc.readErr != nil {
+						wantErr = fmt.Sprintf("failed to read at %s 0x3: %s", location, tc.err)
+					}
+					if err.Error() != wantErr {
+						t.Fatalf("error = %q; want %q", err, wantErr)
+					}
+				}
+				// Reusing a pooled buffer must not change a returned string.
+				if tc.err == nil {
+					f.cr = &cstringReader{Reader: bytes.NewReader([]byte("overwrite\x00"))}
+					_, _ = f.GetCString(0)
+					if got != tc.want {
+						t.Fatal("returned string changed after buffer reuse")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestCStringFileBacking(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		addr     uint64
+		offset   int
+		data     string
+		want     string
+		err      error
+		zeroFill types.SectionFlag
+		memsz    uint64
+		fileEnd  int
+	}{
+		{name: "last file byte", addr: 0x11fc, offset: 0x3fc, data: "end\x00", want: "end"},
+		{name: "BSS alias", addr: 0x1200, offset: 0x400, data: "alias\x00", err: ErrCStringNotFound},
+		{
+			name: "cross file boundary", addr: 0x11fc, offset: 0x3fc, data: "partalias\x00",
+			err: ErrCStringNoTerminator,
+		},
+		{
+			name: "cross memory boundary", addr: 0x100c, offset: 0x20c, data: "partalias\x00",
+			memsz: 0x10, err: ErrCStringNoTerminator,
+		},
+		{
+			name: "truncated prefix", addr: 0x1000, offset: 0x200, data: "hello", fileEnd: 0x205,
+			err: ErrCStringNoTerminator,
+		},
+		{name: "past physical end", addr: 0x1080, fileEnd: 0x205, err: ErrCStringNotFound},
+		{
+			name: "zero fill alias", addr: 0x1040, offset: 0x240, data: "alias\x00",
+			zeroFill: types.Zerofill, err: ErrCStringNotFound,
+		},
+		{
+			name: "GB zero fill alias", addr: 0x1040, offset: 0x240, data: "alias\x00",
+			zeroFill: types.GbZerofill, err: ErrCStringNotFound,
+		},
+		{
+			name: "thread local zero fill alias", addr: 0x1040, offset: 0x240, data: "alias\x00",
+			zeroFill: types.ThreadLocalZerofill, err: ErrCStringNotFound,
+		},
+		{
+			name: "cross zero fill", addr: 0x103c, offset: 0x23c, data: "partalias\x00",
+			zeroFill: types.Zerofill, err: ErrCStringNoTerminator,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			segment := types.Segment64{Addr: 0x1000, Memsz: 0x600, Offset: 0x200, Filesz: 0x200}
+			if tc.memsz != 0 {
+				segment.Memsz = tc.memsz
+			}
+			var sections []types.Section64
+			if tc.zeroFill != 0 {
+				sections = append(sections, types.Section64{Addr: 0x1040, Size: 0x20, Flags: tc.zeroFill})
+			}
+			data := fileBackingMachO(t, segment, sections...)
+			copy(data[tc.offset:], tc.data)
+			if tc.fileEnd != 0 {
+				data = data[:tc.fileEnd]
+			}
+			f, err := NewFile(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := f.GetCString(tc.addr)
+			if got != tc.want || !errors.Is(err, tc.err) {
+				t.Fatalf("GetCString(%#x) = %q, %v; want %q, %v", tc.addr, got, err, tc.want, tc.err)
+			}
+		})
+	}
+}
+
+func TestCStringConfiguredReaders(t *testing.T) {
+	const cacheAddr = 0x9000
+	data := fileBackingMachO(t, types.Segment64{
+		Addr: 0x1000, Memsz: 0x600, Offset: 0x200, Filesz: 0x200,
+	})
+	copy(data[0x480:], "configured\x00")
+	for _, mode := range []string{"cache reader", "section reader", "converter only"} {
+		t.Run(mode, func(t *testing.T) {
+			converter := &types.VMAddrConverter{VMAddr2Offet: func(addr uint64) (uint64, error) {
+				if addr < cacheAddr || addr-cacheAddr >= 0x20 {
+					return 0, io.EOF
+				}
+				return 0x480 + addr - cacheAddr, nil
+			}}
+			reader := types.NewCustomSectionReader(bytes.NewReader(data), converter, 0, int64(len(data)))
+			var config FileConfig
+			switch mode {
+			case "section reader":
+				config = FileConfig{SectionReader: reader}
+			case "converter only":
+				config = FileConfig{VMAddrConverter: *converter}
+			default:
+				config = FileConfig{CacheReader: reader}
+			}
+			f, err := NewFile(bytes.NewReader(data), config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.getOffset(cacheAddr); err == nil {
+				t.Fatal("test setup: configured-reader address maps to the standalone file")
+			}
+			if got, err := f.GetCString(cacheAddr); got != "configured" || err != nil {
+				t.Fatalf("GetCString() = %q, %v", got, err)
+			}
+			if !f.addrResolvable(cacheAddr) {
+				t.Fatal("configured-reader address is unresolvable")
+			}
+		})
+	}
+}
+
+func TestCStringPointerConverterKeepsBackingBounds(t *testing.T) {
+	data := fileBackingMachO(t, types.Segment64{
+		Addr: 0x1000, Memsz: 0x600, Offset: 0x200, Filesz: 0x200,
+	})
+	copy(data[0x400:], "alias\x00")
+	config := FileConfig{VMAddrConverter: types.VMAddrConverter{
+		Converter: func(value uint64) uint64 { return value },
+	}}
+	f, err := NewFile(bytes.NewReader(data), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.GetCString(0x1200); got != "" || !errors.Is(err, ErrCStringNotFound) {
+		t.Fatalf("GetCString() = %q, %v; want no BSS alias", got, err)
+	}
+}
+
+func TestUTF16String(t *testing.T) {
+	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		for _, tc := range []struct {
+			name  string
+			codes []uint16
+			want  string
+		}{
+			{"empty", nil, ""},
+			{"text", []uint16{'A', 0, 0xe9, 0x4e2d}, "A\x00é中"},
+			{"pair", []uint16{0xd83d, 0xde00}, "😀"},
+			{"invalid", []uint16{0xd800, 'A', 0xdc00, 0xd800}, "�A��"},
+			{"adjacent pairs", []uint16{0xd800, 0xd83d, 0xde00, 0xdc00}, "�😀�"},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", order, tc.name), func(t *testing.T) {
+				data := make([]byte, len(tc.codes)*2)
+				for i, code := range tc.codes {
+					order.PutUint16(data[i*2:], code)
+				}
+				f := &File{cr: &cstringReader{Reader: bytes.NewReader(data)}}
+				f.ByteOrder = order
+				got, err := f.getUTF16String(0, uint64(len(tc.codes)))
+				if err != nil || got != tc.want {
+					t.Fatalf("got %q, %v; want %q", got, err, tc.want)
+				}
+			})
+		}
+	}
+	f := &File{cr: &cstringReader{Reader: bytes.NewReader(nil)}}
+	f.ByteOrder = binary.LittleEndian
+	if _, err := f.getUTF16String(0, 1); !errors.Is(err, io.EOF) || err.Error() != "failed to read UTF-16 string at address 0x0: EOF" {
+		t.Fatalf("read error: %v", err)
+	}
+	if _, err := f.getUTF16String(0, (1<<20)+1); err == nil || err.Error() != "implausible UTF-16 char count 1048577 at address 0x0" {
+		t.Fatalf("cap error: %v", err)
+	}
+	f.cr = &cstringReader{Reader: bytes.NewReader(make([]byte, 2<<20))}
+	if got, err := f.getUTF16String(0, 1<<20); err != nil || got != strings.Repeat("\x00", 1<<20) {
+		t.Fatalf("at cap: length=%d err=%v", len(got), err)
+	}
+}
+
+var benchmarkCString string
+
+// One operation reads every C string in the selected on-disk section.
+func BenchmarkGetCString(b *testing.B) {
+	var f *File
+	var closeFile func() error
+	var section *types.Section
+	for _, path := range []string{"/usr/bin/awk", "/usr/bin/strings", "/usr/bin/otool", "/usr/lib/dyld"} {
+		candidate, err := Open(path)
+		var closeCandidate func() error
+		if err == nil {
+			closeCandidate = candidate.Close
+		} else {
+			fat, fatErr := OpenFat(path)
+			if fatErr != nil {
+				continue
+			}
+			if len(fat.Arches) == 0 {
+				_ = fat.Close()
+				continue
+			}
+			candidate = fat.Arches[0].File
+			closeCandidate = fat.Close
+		}
+		if sec := candidate.Section("__TEXT", "__cstring"); sec != nil && sec.Size > 0 {
+			f, closeFile, section = candidate, closeCandidate, sec
+			b.Logf("fixture: %s (%s), section bytes: %d", path, f.CPU, sec.Size)
+			break
+		}
+		_ = closeCandidate()
+	}
+	if f == nil {
+		b.Skip("no on-disk macOS Mach-O with __TEXT.__cstring available")
+	}
+	defer closeFile()
+	data, err := section.Data()
+	if err != nil {
+		b.Fatal(err)
+	}
+	var addresses []uint64
+	for off := 0; off < len(data); {
+		n := bytes.IndexByte(data[off:], 0)
+		if n < 0 {
+			b.Fatal("unterminated __cstring section")
+		}
+		addresses = append(addresses, section.Addr+uint64(off))
+		off += n + 1
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for _, addr := range addresses {
+			s, err := f.GetCString(addr)
+			if err != nil {
+				b.Fatal(err)
+			}
+			benchmarkCString = s
+		}
+	}
+}
+
+// Both benchmarks use the same real Mach-O and include all returned strings.
+func openCStringBenchmark(b *testing.B) *File {
+	b.Helper()
+	for _, path := range []string{"/usr/bin/plutil", "/usr/bin/defaults", "/usr/bin/security"} {
+		f, err := Open(path)
+		var closeFile func() error
+		if err == nil {
+			closeFile = f.Close
+		} else {
+			fat, err := OpenFat(path)
+			if err != nil {
+				continue
+			}
+			if len(fat.Arches) == 0 {
+				_ = fat.Close()
+				continue
+			}
+			f, closeFile = fat.Arches[0].File, fat.Close
+		}
+		if f.Section("__TEXT", "__cstring") != nil && (f.Section("__DATA", "__cfstring") != nil || f.Section("__DATA_CONST", "__cfstring") != nil) {
+			b.Cleanup(func() { _ = closeFile() })
+			b.Logf("fixture: %s (%s)", path, f.CPU)
+			return f
+		}
+		_ = closeFile()
+	}
+	b.Skip("no on-disk macOS Mach-O with __TEXT.__cstring and __cfstring")
+	return nil
+}
+
+func BenchmarkGetCStrings(b *testing.B) {
+	f := openCStringBenchmark(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := f.GetCStrings(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGetCFStrings(b *testing.B) {
+	f := openCStringBenchmark(b)
+	if _, err := f.GetCFStrings(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := f.GetCFStrings(); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

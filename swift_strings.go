@@ -1,8 +1,6 @@
 package macho
 
 import (
-	"errors"
-	"io"
 	"strings"
 
 	"github.com/blacktop/go-macho/types/swift"
@@ -16,20 +14,6 @@ func fullSwiftTypeName(typ *swift.Type) string {
 		}
 	}
 	return strings.Join(parts, ".")
-}
-
-func matchSwiftFieldType(name string, fieldMap map[string]string) (string, bool) {
-	if fieldMap == nil {
-		return "", false
-	}
-	if typ, ok := fieldMap[name]; ok {
-		return typ, true
-	}
-	trimmed := strings.TrimPrefix(name, "_")
-	if typ, ok := fieldMap[trimmed]; ok {
-		return typ, true
-	}
-	return "", false
 }
 
 func swiftClassLookupNames(fullName string, normalize func(string) string) map[string]struct{} {
@@ -73,22 +57,6 @@ func swiftClassLookupNames(fullName string, normalize func(string) string) map[s
 	}
 
 	return names
-}
-
-func swiftClassTypeMatches(typeName string, lookupNames map[string]struct{}, normalize func(string) string) bool {
-	typeName = strings.TrimSpace(typeName)
-	if typeName == "" {
-		return false
-	}
-	if _, ok := lookupNames[typeName]; ok {
-		return true
-	}
-	if normalize != nil {
-		if _, ok := lookupNames[normalize(typeName)]; ok {
-			return true
-		}
-	}
-	return false
 }
 
 func legacySwiftObjCClassName(fullName string) (string, bool) {
@@ -151,66 +119,110 @@ func consumeDecimalPrefix(input string) (value int, digits int) {
 	return value, digits
 }
 
-func (f *File) swiftFieldTypesForClass(fullName string) (map[string]string, error) {
-	types, err := f.GetSwiftTypes()
-	if err != nil {
-		return nil, err
-	}
+// swiftClassIndex resolves the Swift class descriptor for an Objective-C class
+// name without rescanning the type catalog. Each lookup name maps to the first
+// class in GetSwiftTypes order that carries it, raw or normalized, so lookups
+// keep the source-order first-match semantics of a linear scan.
+type swiftClassIndex struct {
+	autoDemangle bool
+	fields       []*swift.Field
+	byName       map[string]int
+}
 
-	lookupNames := swiftClassLookupNames(fullName, f.normalizeSwiftIdentifier)
-
+func buildSwiftClassIndex(
+	types []swift.Type, autoDemangle bool, normalize func(string) string,
+) *swiftClassIndex {
+	idx := &swiftClassIndex{autoDemangle: autoDemangle, byName: make(map[string]int)}
 	for i := range types {
 		typ := &types[i]
 		if typ.Kind != swift.CDKindClass {
 			continue
 		}
-		if !swiftClassTypeMatches(fullSwiftTypeName(typ), lookupNames, f.normalizeSwiftIdentifier) {
+		name := strings.TrimSpace(fullSwiftTypeName(typ))
+		if name == "" {
 			continue
 		}
-		if typ.Fields == nil {
-			return nil, nil
+		pos := len(idx.fields)
+		idx.fields = append(idx.fields, typ.Fields)
+		idx.add(name, pos)
+		if normalize != nil {
+			idx.add(normalize(name), pos)
 		}
-		fieldMap := make(map[string]string)
-		for _, rec := range typ.Fields.Records {
-			if rec.Name == "" || rec.MangledType == "" {
-				continue
-			}
-			fieldMap[rec.Name] = rec.MangledType
-		}
-		return fieldMap, nil
 	}
+	return idx
+}
 
-	return nil, nil
+func (idx *swiftClassIndex) add(name string, pos int) {
+	if _, ok := idx.byName[name]; !ok {
+		idx.byName[name] = pos
+	}
+}
+
+// lookup returns the field descriptor of the first indexed class matching any
+// lookup name. Map iteration order cannot change the result because the
+// lowest class position wins.
+func (idx *swiftClassIndex) lookup(lookupNames map[string]struct{}) (*swift.Field, bool) {
+	best := -1
+	for name := range lookupNames {
+		if pos, ok := idx.byName[name]; ok && (best < 0 || pos < best) {
+			best = pos
+		}
+	}
+	if best < 0 {
+		return nil, false
+	}
+	return idx.fields[best], true
+}
+
+// swiftClassIndexFor returns the class index for the current normalization
+// mode, building it from a complete GetSwiftTypes result. A failed catalog
+// parse is not cached, so later calls report the same error.
+func (f *File) swiftClassIndexFor() (*swiftClassIndex, error) {
+	if idx := f.swiftClasses; idx != nil && idx.autoDemangle == f.swiftAutoDemangle {
+		return idx, nil
+	}
+	types, err := f.GetSwiftTypes()
+	if err != nil {
+		return nil, err
+	}
+	idx := buildSwiftClassIndex(types, f.swiftAutoDemangle, f.normalizeSwiftIdentifier)
+	f.swiftClasses = idx
+	return idx, nil
+}
+
+func (f *File) swiftFieldTypesForClass(fullName string) (map[string]string, error) {
+	idx, err := f.swiftClassIndexFor()
+	if err != nil {
+		return nil, err
+	}
+	fields, ok := idx.lookup(swiftClassLookupNames(fullName, f.normalizeSwiftIdentifier))
+	if !ok || fields == nil {
+		return nil, nil
+	}
+	fieldMap := make(map[string]string, len(fields.Records))
+	for _, rec := range fields.Records {
+		if rec.Name == "" || rec.MangledType == "" {
+			continue
+		}
+		fieldMap[rec.Name] = rec.MangledType
+	}
+	return fieldMap, nil
 }
 
 func (f *File) swiftASCIITypeGuess(addr uint64) (string, bool) {
-	buf := make([]byte, 0x400)
-	n, err := f.ReadAtAddr(buf, addr)
-	if err != nil && !errors.Is(err, io.EOF) {
+	parts, err := f.collectSwiftStrings(addr, 0x400)
+	if err != nil {
 		return "", false
 	}
-	buf = buf[:n]
 
 	best := ""
 	bestScore := -1
-	for i := 0; i < len(buf); {
-		for i < len(buf) && buf[i] == 0 {
-			i++
-		}
-		if i >= len(buf) {
-			break
-		}
-		j := i
-		for j < len(buf) && buf[j] != 0 {
-			j++
-		}
-		candidate := string(buf[i:j])
+	for _, candidate := range parts {
 		score := swiftAsciiScore(candidate)
 		if score > bestScore {
 			bestScore = score
 			best = candidate
 		}
-		i = j + 1
 	}
 	if bestScore > 0 {
 		return best, true

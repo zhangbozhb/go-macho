@@ -210,8 +210,8 @@ func getPropertyType(attrs string) (typ string) {
 				propertyStrong,
 				propertyAtomic,
 				propertyNonAtomic,
-				propertyOptional,
-				propertyType:
+				propertyOptional:
+			case propertyType:
 				typParts = append([]string{strings.TrimPrefix(sub, propertyType)}, typParts...)
 				attr = strings.Join(typParts, ",")
 			default:
